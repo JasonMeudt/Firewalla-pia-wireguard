@@ -16,7 +16,7 @@
 #                AUTO_REGEN_PROFILES="Switzerland CHStreaming" /home/pi/scripts/pia-wg-health.sh
 #
 # Cron (~/.firewalla/config/user_crontab, merged via update_crontab.sh):
-#   */5 * * * * /usr/bin/flock -n /dev/shm/pia-wg-health.lock env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ALLOW_AUTO_REGEN=1 /home/pi/scripts/pia-wg-health.sh 2>&1 | /usr/bin/logger -t pia-wg-health -p local0.info
+#   */5 * * * * /usr/bin/flock -n /dev/shm/pia-wg-health.lock env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ALLOW_AUTO_REGEN=0 AUTO_REGEN_PROFILES=Switzerland /home/pi/scripts/pia-wg-health.sh 2>&1 | /usr/bin/logger -t pia-wg-health -p local0.info
 #
 # Environment Overrides:
 #   WG_PROFILE_DIR          Profile dir (default: /home/pi/.firewalla/run/wg_profile)
@@ -27,6 +27,7 @@
 #   AUTO_REGEN_PROFILES     Space-separated allowlist (default: empty = all active)
 #   MAX_AGE_SEC             Max WireGuard handshake age in seconds (default: 300)
 #   MAX_FAILS_BEFORE_REGEN  Consecutive failures before regen (default: 3)
+#   REGEN_COOLDOWN_SEC      Minimum seconds between regen attempts (default: 3600)
 #   PING_TARGET             Ping target IP (default: 1.1.1.1)
 #   PING_COUNT              Ping packet count (default: 1)
 #   PING_TIMEOUT_SEC        Ping timeout in seconds (default: 2)
@@ -136,7 +137,7 @@ PY
 
 # Load <profile>.json into the running interface without taking it down
 apply_profile() {
-  local profile="$1" iface="vpn_$1" tmp addr old a rc=0
+  local profile="$1" iface="vpn_$1" tmp addr old a pub k rc=0
   tmp="$(mktemp)" || return 1
   addr="$(python3 - "$WG_PROFILE_DIR/$profile.json" "$tmp" <<'PY'
 import json, sys
@@ -151,9 +152,13 @@ with open(sys.argv[2], "w") as f:
 a = c["addresses"][0]
 print(a if "/" in a else a + "/32")
 PY
-  )" && sudo -n wg setconf "$iface" "$tmp" || rc=1
+  )" && pub="$(sed -n 's/^PublicKey = //p' "$tmp")" && sudo -n wg addconf "$iface" "$tmp" || rc=1
   rm -f "$tmp"
   [[ "$rc" -eq 0 ]] || return 1
+  [[ -n "$pub" ]] || return 1
+  for k in $(sudo -n wg show "$iface" peers); do
+    [[ "$k" == "$pub" ]] || sudo -n wg set "$iface" peer "$k" remove || return 1
+  done
   # add before deleting: removing the last address also drops its routes
   old="$(sudo -n ip -4 -o addr show dev "$iface" | awk '{print $4}')" || return 1
   for a in $old; do [[ "$a" == "$addr" || "$a/32" == "$addr" ]] && return 0; done
@@ -177,12 +182,7 @@ regen_profile() {
   current="$(jq -r '.displayName // empty' "$WG_PROFILE_DIR/$profile.settings" 2>/dev/null || true)"
   name="${current:-PIA $name}"
 
-  # pia-wg reuses a cached token after it expires; drop it only if it can log in again
-  if grep -Eq '^PIA_PASSWORD=.+' "$PIA_DIR/pia-wg.conf" 2>/dev/null; then
-    rm -f "$PIA_DIR/token"
-  fi
-
-  if ! "$REGEN_SCRIPT" --region "$region" --id "$profile" --name "$name"; then
+  if ! timeout 180 "$REGEN_SCRIPT" --region "$region" --id "$profile" --name "$name"; then
     log_msg "ERROR REGEN_FAIL profile=$profile region=$region name=\"$name\""
     return 1
   fi
@@ -279,6 +279,10 @@ check_iface() {
   log_msg "WARN iface=$iface profile=$profile age=${age}s ping=${ping_status} fails=${fails}"
 
   if [[ "$ALLOW_AUTO_REGEN" == "1" ]] && profile_in_auto_regen "$profile" && [[ "$fails" -ge "$MAX_FAILS_BEFORE_REGEN" ]]; then
+    if ! ping -c 1 -W "$PING_TIMEOUT_SEC" "$PING_TARGET" >/dev/null 2>&1; then
+      log_msg "WARN profile=$profile regen=skipped reason=wan_down"
+      return 0
+    fi
     cooldown_sec="${REGEN_COOLDOWN_SEC:-3600}"
     stamp_file="${STATE_DIR}/${profile}.last_regen"
     now_ts="$(date +%s)"
